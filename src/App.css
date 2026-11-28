@@ -112,6 +112,9 @@ h1 {
   color: #e74c3c;
   margin-top: 8px;
   font-size: 15px;
+  text-align: left;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .result-section {

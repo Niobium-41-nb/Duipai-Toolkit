@@ -1,20 +1,20 @@
 import About from './About.jsx';
 import Donate from './Donate.jsx';
-import { useState, useEffect } from 'react'
-import MonacoEditor from '@monaco-editor/react'
-import JSZip from 'jszip';
-import * as XLSX from 'xlsx';
-import './App.css'
+import { lazy, Suspense, useState, useEffect } from 'react';
+import { createXlsxBlob } from './xlsx.js';
+import './App.css';
+
+const MonacoEditor = lazy(() => import('@monaco-editor/react'));
 
 // 预设与文件名映射
 const presetFileMap = {
-  'random-int': 'presets/random-int.cpp',
-  'permutation': 'presets/permutation.cpp',
-  'multi-random-array': 'presets/multi-random-array.cpp',
+  'random-int': '/presets/random-int.cpp',
+  'permutation': '/presets/permutation.cpp',
+  'multi-random-array': '/presets/multi-random-array.cpp',
 };
 
 // 获取 API 基础路径，开发环境用 localhost，生产用相对路径
-const API_BASE = window.location.hostname === 'localhost' ? 'http://localhost:3001' : '';
+const API_BASE = import.meta.env.DEV ? 'http://localhost:3001' : '';
 
 function App() {
   // 文件状态
@@ -23,6 +23,7 @@ function App() {
   const [preset, setPreset] = useState('');
   // 对拍结果
   const [results, setResults] = useState([]);
+  const [taskId, setTaskId] = useState('');
   // 加载状态
   const [loading, setLoading] = useState(false);
   // 错误信息
@@ -103,33 +104,49 @@ function App() {
       const data = await resp.json();
       if (!resp.ok || data.error) {
         setError(data.error || '上传失败');
-        setLoading(false);
         return;
       }
-      // 上传成功后自动发起对拍
-      await handleDuipai();
+      setTaskId(data.taskId);
+      await handleDuipai(data.taskId);
     } catch {
       setError('上传失败，无法连接服务器');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   // 发起对拍请求
-  const handleDuipai = async () => {
+  const handleDuipai = async (id = taskId) => {
+    if (!id) {
+      setError('请先上传代码');
+      return;
+    }
     setLoading(true);
     setError('');
+    setResults([]);
     try {
       const res = await fetch(API_BASE + '/api/duipai', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rounds })
+        body: JSON.stringify({ taskId: id, rounds })
       });
       const data = await res.json();
+      if (!res.ok || data.error) {
+        setError(data.error || '对拍失败');
+        return;
+      }
       setResults(data.results || []);
     } catch {
-      setError('对拍失败');
+      setError('对拍失败，无法连接服务器');
+    } finally {
+      setLoading(false);
+      setTaskId('');
+      fetch(API_BASE + '/api/cleanup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ taskId: id })
+      }).catch(() => {});
     }
-    setLoading(false);
   };
 
   // 导出对拍结果为 txt、zip、xlsx、json
@@ -159,6 +176,7 @@ function App() {
         URL.revokeObjectURL(url);
       }, 100);
     } else if (downloadFormat === 'zip') {
+      const { default: JSZip } = await import('jszip');
       const zip = new JSZip();
       filtered.forEach((r, i) => {
         zip.file(`case${i+1}/data.in`, r.input || '');
@@ -183,11 +201,7 @@ function App() {
           i+1, r.input, r.brute, r.prog, r.ok ? '✔️' : '❌', r.error || ''
         ])
       ];
-      const ws = XLSX.utils.aoa_to_sheet(wsData);
-      const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, '对拍结果');
-      const wbout = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
-      const blob = new Blob([wbout], { type: 'application/octet-stream' });
+      const blob = await createXlsxBlob(wsData);
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -241,6 +255,7 @@ function App() {
         </label>
       </div>
       {useEditor ? (
+        <Suspense fallback={<CustomMonacoLoading />}>
         <div className="editor-section">
           <div style={{ marginBottom: 16 }}>
             <b>暴力解 brute.cpp</b>
@@ -282,6 +297,7 @@ function App() {
             />
           </div>
         </div>
+        </Suspense>
       ) : (
         <div className="upload-section">
           <label>暴力解 brute.cpp: <input type="file" accept=".cpp" onChange={e => handleFileChange(e, 'brute')} /></label><br />
@@ -383,7 +399,7 @@ function App() {
           <tbody>
             {(showOnlyDiff ? results.filter(r => !r.ok) : results).map((r, i) => (
               <tr key={i} style={{ background: r.ok ? '#eaffea' : '#ffeaea' }}>
-                <td><pre>{r.input}</pre></td>
+                <td><pre>{r.input}</pre>{r.error && <div className="error">{r.error}</div>}</td>
                 <td><pre>{r.brute}</pre></td>
                 <td><pre>{r.prog}</pre></td>
                 <td>{r.ok ? '✔️' : '❌'}</td>

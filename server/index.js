@@ -1,141 +1,205 @@
-// Node.js + Express 后端入口，支持 C++ 代码编译、运行与对拍逻辑
-/* eslint-disable */
 const express = require('express');
 const fileUpload = require('express-fileupload');
 const cors = require('cors');
 const path = require('path');
+const { randomUUID } = require('crypto');
 const { execFile } = require('child_process');
+const { promisify } = require('util');
 const fs = require('fs');
 
+const execFileAsync = promisify(execFile);
 const app = express();
-const PORT = 3001;
-
-// 兼容 __dirname
-// const __dirname = path.resolve();
+const UPLOAD_ROOT = process.env.UPLOAD_DIR
+  ? path.resolve(process.env.UPLOAD_DIR)
+  : path.join(__dirname, 'uploads');
+const PRESET_DIR = path.join(__dirname, '../public/presets');
+const TASK_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const MAX_OUTPUT_SIZE = 10 * 1024 * 1024;
+const CXX = process.env.CXX || 'g++';
+const presetFileMap = {
+  'random-int': path.join(PRESET_DIR, 'random-int.cpp'),
+  permutation: path.join(PRESET_DIR, 'permutation.cpp'),
+  'multi-random-array': path.join(PRESET_DIR, 'multi-random-array.cpp'),
+};
 
 app.use(cors());
-app.use(fileUpload());
-app.use(express.json());
+app.use(fileUpload({ limits: { fileSize: 2 * 1024 * 1024, files: 3 } }));
+app.use(express.json({ limit: '16kb' }));
 
-// 上传接口：接收 brute.cpp、prog.cpp、gen.cpp 或预设
-app.post('/api/upload', (req, res) => {
-  const uploadDir = path.join(__dirname, 'uploads');
-  if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir);
-  // 允许 gen.cpp 缺省（用预设）
-  if (!req.files || !req.files.brute || !req.files.prog) {
-    return res.status(400).json({ error: '请上传 brute.cpp、prog.cpp' });
-  }
-  req.files.brute.mv(path.join(uploadDir, 'brute.cpp'));
-  req.files.prog.mv(path.join(uploadDir, 'prog.cpp'));
-  if (req.files.gen) {
-    req.files.gen.mv(path.join(uploadDir, 'gen.cpp'));
-  } else if (req.body.preset) {
-    // 读取 presets 目录下的 cpp 文件作为预设生成器代码
-    const presetFileMap = {
-      'random-int': path.join(__dirname, '../presets/random-int.cpp'),
-      'permutation': path.join(__dirname, '../presets/permutation.cpp'),
-      'multi-random-array': path.join(__dirname, '../presets/multi-random-array.cpp'),
-    };
-    const presetPath = presetFileMap[req.body.preset];
-    if (!presetPath || !fs.existsSync(presetPath)) {
-      return res.status(400).json({ error: '预设生成器不存在' });
-    }
-    const presetCode = fs.readFileSync(presetPath, 'utf-8');
-    fs.writeFileSync(path.join(uploadDir, 'gen.cpp'), presetCode);
-  } else {
-    return res.status(400).json({ error: '请上传 gen.cpp 或选择预设' });
-  }
-  res.json({ message: '上传成功' });
-});
+function isTaskId(value) {
+  return typeof value === 'string' && TASK_ID_PATTERN.test(value);
+}
 
-// 对拍接口：编译并运行多组数据
-app.post('/api/duipai', async (req, res) => {
-  const uploadDir = path.join(__dirname, 'uploads');
-  let rounds = 10;
-  if (req.body && req.body.rounds) {
-    rounds = Math.max(1, Math.min(100, parseInt(req.body.rounds)));
-  }
-  const timeout = 2000; // ms
-  // 编译
-  function compile(src, out) {
-    return new Promise((resolve, reject) => {
-      execFile('g++', [src, '-O2', '-std=c++17', '-o', out], { timeout: 10000 }, (err, stdout, stderr) => {
-        if (err) reject(stderr || err.message); else resolve();
-      });
+function getTaskDir(taskId) {
+  return path.join(UPLOAD_ROOT, taskId);
+}
+
+function parseRounds(value) {
+  if (value === undefined) return 10;
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  if (typeof value === 'string' && value.trim() === '') return null;
+  const rounds = Number(value);
+  return Number.isInteger(rounds) && rounds >= 1 && rounds <= 100 ? rounds : null;
+}
+
+async function compile(src, out) {
+  try {
+    await execFileAsync(CXX, [src, '-O2', '-std=c++17', '-o', out], {
+      timeout: 10000,
+      maxBuffer: MAX_OUTPUT_SIZE,
+      windowsHide: true,
     });
+    return '';
+  } catch (err) {
+    return err.stderr || err.message;
   }
-  // 运行可执行文件，输入input，返回stdout
-  function runExe(exe, input) {
-    return new Promise((resolve, reject) => {
-      const p = execFile(exe, { timeout }, (err, stdout, stderr) => {
-        if (err) reject(stderr || err.message); else resolve(stdout);
-      });
-      if (p.stdin) {
-        p.stdin.write(input);
-        p.stdin.end();
+}
+
+function runExe(exe, input, timeout) {
+  return new Promise((resolve, reject) => {
+    const child = execFile(exe, {
+      timeout,
+      maxBuffer: MAX_OUTPUT_SIZE,
+      windowsHide: true,
+    }, (err, stdout, stderr) => {
+      if (err) {
+        reject(new Error(stderr.trim() || (err.killed ? `运行超时（${timeout}ms）` : err.message)));
+      } else {
+        resolve(stdout);
       }
     });
+    child.stdin.on('error', () => {});
+    child.stdin.end(input);
+  });
+}
+
+function trimLines(value) {
+  return value.split(/\r?\n/).map(line => line.trimEnd()).join('\n').trim();
+}
+
+app.post('/api/upload', async (req, res) => {
+  const { brute, prog, gen } = req.files || {};
+  const isFile = file => file && typeof file.mv === 'function';
+  if (!isFile(brute) || !isFile(prog) || (gen && !isFile(gen))) {
+    return res.status(400).json({ error: '请上传 brute.cpp、prog.cpp' });
   }
-  // 逐行去除末尾空白
-  function trimLines(str) {
-    return str.split(/\r?\n/).map(s => s.trimEnd()).join('\n').trim();
+
+  const preset = req.body?.preset;
+  const presetPath = presetFileMap[preset];
+  if (!gen && (!preset || !presetPath || !fs.existsSync(presetPath))) {
+    return res.status(400).json({ error: '请上传 gen.cpp 或选择有效的预设' });
   }
+
+  const taskId = randomUUID();
+  const taskDir = getTaskDir(taskId);
   try {
-    await compile(path.join(uploadDir, 'brute.cpp'), path.join(uploadDir, 'brute.exe'));
-    await compile(path.join(uploadDir, 'prog.cpp'), path.join(uploadDir, 'prog.exe'));
-    await compile(path.join(uploadDir, 'gen.cpp'), path.join(uploadDir, 'gen.exe'));
-  } catch (e) {
-    return res.json({ status: 'compile_error', error: e.toString() });
+    const presetCode = gen ? '' : await fs.promises.readFile(presetPath, 'utf-8');
+    await fs.promises.mkdir(taskDir, { recursive: true });
+    await Promise.all([
+      brute.mv(path.join(taskDir, 'brute.cpp')),
+      prog.mv(path.join(taskDir, 'prog.cpp')),
+      gen
+        ? gen.mv(path.join(taskDir, 'gen.cpp'))
+        : fs.promises.writeFile(path.join(taskDir, 'gen.cpp'), presetCode),
+    ]);
+    return res.status(201).json({ message: '上传成功', taskId });
+  } catch (err) {
+    await fs.promises.rm(taskDir, { recursive: true, force: true });
+    console.error('Upload failed:', err);
+    return res.status(500).json({ error: '上传失败，请重试' });
   }
-  const results = [];
-  for (let i = 0; i < rounds; ++i) {
-    let input = '';
-    try {
-      input = await runExe(path.join(uploadDir, 'gen.exe'), '');
-    } catch (e) {
-      results.push({ input: '', brute: '', prog: '', ok: false, error: '数据生成失败: ' + e.toString() });
-      continue;
-    }
-    let bruteOut = '', progOut = '';
-    let bruteErr = '', progErr = '';
-    try {
-      bruteOut = await runExe(path.join(uploadDir, 'brute.exe'), input);
-    } catch (e) {
-      bruteErr = e.toString();
-    }
-    try {
-      progOut = await runExe(path.join(uploadDir, 'prog.exe'), input);
-    } catch (e) {
-      progErr = e.toString();
-    }
-    // 比对输出
-    const ok = !bruteErr && !progErr && trimLines(bruteOut) === trimLines(progOut);
-    results.push({
-      input: input.trim(),
-      brute: bruteErr ? `[运行错误]\n${bruteErr}` : bruteOut.trim(),
-      prog: progErr ? `[运行错误]\n${progErr}` : progOut.trim(),
-      ok,
-      error: bruteErr || progErr || ''
-    });
-  }
-  res.json({ status: 'success', results });
 });
 
-// 清理对拍残余文件接口
-app.post('/api/cleanup', (req, res) => {
-  const uploadDir = path.join(__dirname, 'uploads');
-  if (!fs.existsSync(uploadDir)) return res.json({ status: 'ok', message: '无残余文件' });
-  const files = fs.readdirSync(uploadDir);
-  let removed = [];
-  for (const file of files) {
-    if (/\.(exe|cpp|in|out|tmp|txt)$/i.test(file)) {
-      try {
-        fs.unlinkSync(path.join(uploadDir, file));
-        removed.push(file);
-      } catch {}
-    }
+app.post('/api/duipai', async (req, res) => {
+  const rounds = parseRounds(req.body?.rounds);
+  if (rounds === null) {
+    return res.status(400).json({ error: '对拍轮数必须为 1 到 100 之间的整数' });
   }
-  res.json({ status: 'ok', removed });
+
+  const taskId = req.body?.taskId;
+  if (!isTaskId(taskId)) {
+    return res.status(400).json({ error: '任务 ID 无效，请重新上传代码' });
+  }
+
+  const taskDir = getTaskDir(taskId);
+  const sources = ['brute.cpp', 'prog.cpp', 'gen.cpp'].map(file => path.join(taskDir, file));
+  try {
+    await Promise.all(sources.map(source => fs.promises.access(source)));
+  } catch {
+    return res.status(404).json({ error: '任务不存在或文件不完整，请重新上传' });
+  }
+
+  try {
+    const compilation = await Promise.all([
+      compile(sources[0], path.join(taskDir, 'brute.exe'))
+        .then(error => error && `brute.cpp 编译失败：\n${error}`),
+      compile(sources[1], path.join(taskDir, 'prog.exe'))
+        .then(error => error && `prog.cpp 编译失败：\n${error}`),
+      compile(sources[2], path.join(taskDir, 'gen.exe'))
+        .then(error => error && `gen.cpp 编译失败：\n${error}`),
+    ]);
+    const compileError = compilation.find(Boolean);
+    if (compileError) {
+      return res.status(422).json({ status: 'compile_error', error: compileError });
+    }
+
+    const executables = ['brute.exe', 'prog.exe', 'gen.exe'].map(file => path.join(taskDir, file));
+    const results = [];
+    for (let i = 0; i < rounds; i += 1) {
+      let input;
+      try {
+        input = await runExe(executables[2], '', 2000);
+      } catch (err) {
+        results.push({
+          input: '',
+          brute: '',
+          prog: '',
+          ok: false,
+          error: `数据生成失败：${err.message}`,
+        });
+        continue;
+      }
+
+      const [bruteResult, progResult] = await Promise.allSettled([
+        runExe(executables[0], input, 2000),
+        runExe(executables[1], input, 2000),
+      ]);
+      const bruteError = bruteResult.status === 'rejected' ? bruteResult.reason.message : '';
+      const progError = progResult.status === 'rejected' ? progResult.reason.message : '';
+      const bruteOutput = bruteResult.status === 'fulfilled' ? bruteResult.value : '';
+      const progOutput = progResult.status === 'fulfilled' ? progResult.value : '';
+      const ok = !bruteError && !progError && trimLines(bruteOutput) === trimLines(progOutput);
+      results.push({
+        input: input.trim(),
+        brute: bruteError ? `[运行错误]\n${bruteError}` : bruteOutput.trim(),
+        prog: progError ? `[运行错误]\n${progError}` : progOutput.trim(),
+        ok,
+        error: bruteError || progError || '',
+      });
+    }
+    return res.json({ status: 'success', results });
+  } catch (err) {
+    console.error('Duipai failed:', err);
+    return res.status(500).json({ error: '对拍失败，请稍后重试' });
+  }
+});
+
+app.post('/api/cleanup', async (req, res) => {
+  const taskId = req.body?.taskId;
+  if (!isTaskId(taskId)) {
+    return res.status(400).json({ error: '任务 ID 无效' });
+  }
+  try {
+    await fs.promises.rm(getTaskDir(taskId), { recursive: true, force: true });
+    return res.json({ status: 'ok' });
+  } catch (err) {
+    console.error('Cleanup failed:', err);
+    return res.status(500).json({ error: '清理失败，请稍后重试' });
+  }
+});
+
+app.use('/api', (req, res) => {
+  res.status(404).json({ error: '接口不存在' });
 });
 
 const isProd = process.env.NODE_ENV === 'production' || process.env.STATIC_SERVE === '1';
@@ -143,8 +207,7 @@ if (isProd) {
   const distPath = path.join(__dirname, '../dist');
   if (fs.existsSync(distPath)) {
     app.use(express.static(distPath));
-    app.get('*', (req, res, next) => {
-      if (req.path.startsWith('/api/')) return next();
+    app.get('*', (req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
     console.log('Serving static front-end from dist/');
@@ -153,11 +216,24 @@ if (isProd) {
   }
 }
 
-app.listen(PORT, () => {
-  console.log(`Server running at http://localhost:${PORT}`);
-  if (isProd) {
-    console.log('Production mode: static front-end enabled.');
-  } else {
-    console.log('Development mode: please run "npm run dev" in project root for front-end.');
-  }
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 500;
+  const message = status === 413 ? '上传文件不能超过 2MB' : '服务器内部错误';
+  console.error(err);
+  res.status(status).json({ error: message });
 });
+
+if (require.main === module) {
+  const port = Number(process.env.PORT) || 3001;
+  app.listen(port, () => {
+    console.log(`Server running at http://localhost:${port}`);
+    if (isProd) {
+      console.log('Production mode: static front-end enabled.');
+    } else {
+      console.log('Development mode: please run "npm run dev" in project root for front-end.');
+    }
+  });
+}
+
+module.exports = app;
